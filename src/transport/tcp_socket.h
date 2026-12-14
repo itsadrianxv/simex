@@ -35,6 +35,9 @@ class TCPSocket final {
   [[nodiscard]] auto inboundSize() const noexcept -> std::size_t { return next_rcv_valid_index_; }
   [[nodiscard]] auto inboundData() const noexcept -> const char * { return inbound_data_.data(); }
   [[nodiscard]] auto outboundPendingSize() const noexcept -> std::size_t { return next_send_valid_index_; }
+  [[nodiscard]] auto outboundAvailable() const noexcept -> std::size_t {
+    return kBufferSize - next_send_valid_index_;
+  }
   [[nodiscard]] auto peerClosed() const noexcept -> bool { return peer_closed_; }
   [[nodiscard]] auto dead() const noexcept -> bool { return dead_; }
   [[nodiscard]] auto lastRound() const noexcept -> Round { return last_round_; }
