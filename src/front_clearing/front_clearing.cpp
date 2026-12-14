@@ -1,151 +1,171 @@
 #include "front_clearing/front_clearing.h"
 
-#include <limits>
 #include <algorithm>
+#include <limits>
 #include <sstream>
+#include <utility>
 
 namespace simex::exchange {
 
-auto FrontClearing::account(simex::common::ClientId client_id) -> AccountState & {
-  return accounts_[client_id];
-}
+FrontClearing::FrontClearing() : reservations_(256) {}
 
-simex::common::Qty &FrontClearing::positionSlot(PositionState &position_state,
-                                         const ClearingOrder &order) noexcept {
-  if (order.position_effect == simex::common::PositionEffect::CLOSE_TODAY) {
-    return order.side == simex::common::Side::BUY ? position_state.short_today
-                                           : position_state.long_today;
+auto FrontClearing::growOrOverflowAccount(simex::common::ClientId client_id) -> AccountState & {
+  if (client_id < kDirectAccountLimit) {
+    if (client_id >= direct_accounts_.size()) {
+      const std::size_t new_size =
+          std::min(kDirectAccountLimit, std::max<std::size_t>(64, client_id + 64));
+      direct_accounts_.resize(new_size);
+      direct_present_.resize(new_size, 0);
+    }
+    if (!direct_present_[client_id]) {
+      direct_present_[client_id] = 1;
+      active_direct_ids_.push_back(client_id);
+    }
+    return direct_accounts_[client_id];
   }
-  return order.side == simex::common::Side::BUY ? position_state.short_yesterday
-                                         : position_state.long_yesterday;
+  return overflow_accounts_[client_id];
 }
 
-auto FrontClearing::positionSlot(const PositionState &position_state,
-                                 const ClearingOrder &order) const noexcept -> simex::common::Qty {
-  if (order.position_effect == simex::common::PositionEffect::CLOSE_TODAY) {
-    return order.side == simex::common::Side::BUY ? position_state.short_today
-                                           : position_state.long_today;
+auto FrontClearing::findAccount(simex::common::ClientId client_id) noexcept -> AccountState * {
+  if (client_id < kDirectAccountLimit) [[likely]] {
+    if (client_id < direct_present_.size() && direct_present_[client_id]) {
+      return &direct_accounts_[client_id];
+    }
+    return nullptr;
   }
-  return order.side == simex::common::Side::BUY ? position_state.short_yesterday
-                                         : position_state.long_yesterday;
+  const auto it = overflow_accounts_.find(client_id);
+  return it == overflow_accounts_.end() ? nullptr : &it->second;
 }
 
-simex::common::Qty &FrontClearing::frozenSlot(AccountState &account_state,
-                                      const ClearingOrder &order) noexcept {
-  if (order.position_effect == simex::common::PositionEffect::CLOSE_TODAY) {
-    return order.side == simex::common::Side::BUY ? account_state.frozen_short_today
-                                           : account_state.frozen_long_today;
+auto FrontClearing::findAccount(simex::common::ClientId client_id) const noexcept
+    -> const AccountState * {
+  if (client_id < kDirectAccountLimit) [[likely]] {
+    if (client_id < direct_present_.size() && direct_present_[client_id]) {
+      return &direct_accounts_[client_id];
+    }
+    return nullptr;
   }
-  return order.side == simex::common::Side::BUY ? account_state.frozen_short_yesterday
-                                         : account_state.frozen_long_yesterday;
+  const auto it = overflow_accounts_.find(client_id);
+  return it == overflow_accounts_.end() ? nullptr : &it->second;
 }
 
-auto FrontClearing::frozenSlot(const AccountState &account_state,
-                               const ClearingOrder &order) const noexcept -> simex::common::Qty {
-  if (order.position_effect == simex::common::PositionEffect::CLOSE_TODAY) {
-    return order.side == simex::common::Side::BUY ? account_state.frozen_short_today
-                                           : account_state.frozen_long_today;
-  }
-  return order.side == simex::common::Side::BUY ? account_state.frozen_short_yesterday
-                                         : account_state.frozen_long_yesterday;
-}
-
-auto FrontClearing::available(const AccountState &account_state,
-                              const ClearingOrder &order) const noexcept -> simex::common::Qty {
-  if (order.position_effect == simex::common::PositionEffect::OPEN) {
-    return std::numeric_limits<simex::common::Qty>::max();
-  }
-  const auto held = positionSlot(account_state.position, order);
-  const auto frozen = frozenSlot(account_state, order);
-  return held >= frozen ? held - frozen : 0;
-}
-
-auto FrontClearing::validateAndReserve(const ClearingOrder &order) -> ClearingAdmission {
+auto FrontClearing::beginAggressive(const ClearingOrder &order, ActiveAggressive *out)
+    -> ClearingAdmission {
   if (order.client_id == simex::common::INVALID_CLIENT_ID ||
-      order.client_order_id == simex::common::INVALID_ORDER_ID || order.qty == 0) {
+      order.client_order_id == simex::common::INVALID_ORDER_ID || order.qty == 0) [[unlikely]] {
     return {false, simex::common::ReasonCode::INVALID_QTY};
   }
 
-  const OrderKey key{order.client_id, order.client_order_id};
-  if (reservations_.contains(key)) {
+  if (reservations_.containsWithHint(order.client_id, order.client_order_id, &out->slot_hint))
+      [[unlikely]] {
     return {false, simex::common::ReasonCode::DUPLICATE_ORDER_ID};
   }
 
-  AccountState *account_state = nullptr;
-  if (order.position_effect == simex::common::PositionEffect::OPEN) {
-    account_state = &account(order.client_id);
-  } else {
-    const auto found_account = accounts_.find(order.client_id);
-    if (found_account == accounts_.end() || available(found_account->second, order) < order.qty) {
-      return {false, order.position_effect == simex::common::PositionEffect::CLOSE_TODAY
-                         ? simex::common::ReasonCode::INSUFFICIENT_CLOSE_TODAY
-                         : simex::common::ReasonCode::INSUFFICIENT_CLOSE_YESTERDAY};
-    }
-    account_state = &found_account->second;
+  out->client_id = order.client_id;
+  out->client_order_id = order.client_order_id;
+  out->remaining = order.qty;
+  out->side = order.side;
+
+  if (order.position_effect == simex::common::PositionEffect::OPEN) [[likely]] {
+    out->is_open = true;
+    out->close_bucket = 0;
+    out->account_ptr = &getOrCreateAccount(order.client_id);
+    return {true, simex::common::ReasonCode::NONE};
   }
 
-  if (order.position_effect != simex::common::PositionEffect::OPEN &&
-      available(*account_state, order) < order.qty) {
+  auto *account_state = findAccount(order.client_id);
+  const std::size_t bucket = closeBucket(order.side, order.position_effect);
+  if (account_state == nullptr || account_state->pos[bucket] < account_state->frozen[bucket] ||
+      account_state->pos[bucket] - account_state->frozen[bucket] < order.qty) {
     return {false, order.position_effect == simex::common::PositionEffect::CLOSE_TODAY
                        ? simex::common::ReasonCode::INSUFFICIENT_CLOSE_TODAY
                        : simex::common::ReasonCode::INSUFFICIENT_CLOSE_YESTERDAY};
   }
 
-  if (order.position_effect != simex::common::PositionEffect::OPEN) {
-    auto &frozen = frozenSlot(*account_state, order);
-    frozen += order.qty;
+  account_state->frozen[bucket] += order.qty;
+  out->is_open = false;
+  out->close_bucket = static_cast<std::uint8_t>(bucket);
+  out->account_ptr = account_state;
+  return {true, simex::common::ReasonCode::NONE};
+}
+
+auto FrontClearing::validateAndReserve(const ClearingOrder &order) -> ClearingAdmission {
+  if (order.client_id == simex::common::INVALID_CLIENT_ID ||
+      order.client_order_id == simex::common::INVALID_ORDER_ID || order.qty == 0) [[unlikely]] {
+    return {false, simex::common::ReasonCode::INVALID_QTY};
   }
-  reservations_.emplace(key, Reservation{order, order.qty});
+
+  if (order.position_effect == simex::common::PositionEffect::OPEN) [[likely]] {
+    if (!reservations_.tryInsert(order.client_id, order.client_order_id, order.qty)) [[unlikely]] {
+      return {false, simex::common::ReasonCode::DUPLICATE_ORDER_ID};
+    }
+    (void)getOrCreateAccount(order.client_id);
+    return {true, simex::common::ReasonCode::NONE};
+  }
+
+  if (reservations_.contains(order.client_id, order.client_order_id)) [[unlikely]] {
+    return {false, simex::common::ReasonCode::DUPLICATE_ORDER_ID};
+  }
+
+  auto *account_state = findAccount(order.client_id);
+  const std::size_t bucket = closeBucket(order.side, order.position_effect);
+  if (account_state == nullptr || account_state->pos[bucket] < account_state->frozen[bucket] ||
+      account_state->pos[bucket] - account_state->frozen[bucket] < order.qty) {
+    return {false, order.position_effect == simex::common::PositionEffect::CLOSE_TODAY
+                       ? simex::common::ReasonCode::INSUFFICIENT_CLOSE_TODAY
+                       : simex::common::ReasonCode::INSUFFICIENT_CLOSE_YESTERDAY};
+  }
+
+  account_state->frozen[bucket] += order.qty;
+  reservations_.tryInsert(order.client_id, order.client_order_id, order.qty);
   return {true, simex::common::ReasonCode::NONE};
 }
 
 auto FrontClearing::onFill(const ClearingOrder &order, simex::common::Qty fill_qty) -> bool {
-  if (fill_qty == 0 || fill_qty > order.qty) {
+  if (fill_qty == 0 || fill_qty > order.qty) [[unlikely]] {
     return false;
   }
 
-  const OrderKey key{order.client_id, order.client_order_id};
-  const auto found = reservations_.find(key);
-  if (found == reservations_.end() || found->second.remaining < fill_qty) {
+  auto *remaining = reservations_.find(order.client_id, order.client_order_id);
+  if (remaining == nullptr || *remaining < fill_qty) [[unlikely]] {
     return false;
   }
 
-  auto &account_state = account(order.client_id);
-  if (order.position_effect == simex::common::PositionEffect::OPEN) {
-    auto &position = order.side == simex::common::Side::BUY ? account_state.position.long_today
-                                                     : account_state.position.short_today;
-    position += fill_qty;
+  auto &account_state = getOrCreateAccount(order.client_id);
+  if (order.position_effect == simex::common::PositionEffect::OPEN) [[likely]] {
+    const std::size_t open_bucket = (order.side == simex::common::Side::BUY) ? 1U : 0U;
+    account_state.pos[open_bucket] += fill_qty;
   } else {
-    auto &position = positionSlot(account_state.position, order);
-    if (position < fill_qty) {
+    const std::size_t bucket = closeBucket(order.side, order.position_effect);
+    if (account_state.pos[bucket] < fill_qty) [[unlikely]] {
       return false;
     }
-    position -= fill_qty;
-    frozenSlot(account_state, order) -= fill_qty;
+    account_state.pos[bucket] -= fill_qty;
+    account_state.frozen[bucket] -= fill_qty;
   }
 
-  found->second.remaining -= fill_qty;
-  if (found->second.remaining == 0) {
-    reservations_.erase(found);
+  *remaining -= fill_qty;
+  if (*remaining == 0) {
+    reservations_.eraseByValuePtr(remaining);
   }
   return true;
 }
 
 auto FrontClearing::onCancel(const ClearingOrder &order, simex::common::Qty leaves_qty) -> bool {
-  const OrderKey key{order.client_id, order.client_order_id};
-  const auto found = reservations_.find(key);
-  if (found == reservations_.end()) {
+  auto *remaining = reservations_.find(order.client_id, order.client_order_id);
+  if (remaining == nullptr) [[unlikely]] {
     return order.position_effect == simex::common::PositionEffect::OPEN && leaves_qty == 0;
   }
-  if (leaves_qty != found->second.remaining) {
+  if (*remaining != leaves_qty) [[unlikely]] {
     return false;
   }
 
-  auto &account_state = account(order.client_id);
-  if (order.position_effect != simex::common::PositionEffect::OPEN) {
-    frozenSlot(account_state, order) -= leaves_qty;
+  if (order.position_effect != simex::common::PositionEffect::OPEN) [[unlikely]] {
+    auto &account_state = getOrCreateAccount(order.client_id);
+    const std::size_t bucket = closeBucket(order.side, order.position_effect);
+    account_state.frozen[bucket] -= leaves_qty;
   }
-  reservations_.erase(found);
+  reservations_.eraseByValuePtr(remaining);
   return true;
 }
 
@@ -153,15 +173,22 @@ auto FrontClearing::onTradingDayRollover() -> bool {
   if (!reservations_.empty()) {
     return false;
   }
-  for (auto &[client_id, account_state] : accounts_) {
-    account_state.position.long_yesterday = account_state.position.long_today;
-    account_state.position.short_yesterday = account_state.position.short_today;
-    account_state.position.long_today = 0;
-    account_state.position.short_today = 0;
-    account_state.frozen_long_today = 0;
-    account_state.frozen_short_today = 0;
-    account_state.frozen_long_yesterday = 0;
-    account_state.frozen_short_yesterday = 0;
+  const auto roll = [](AccountState &st) {
+    st.pos[3] = st.pos[1];  // long_yesterday = long_today
+    st.pos[2] = st.pos[0];  // short_yesterday = short_today
+    st.pos[1] = 0;          // long_today = 0
+    st.pos[0] = 0;          // short_today = 0
+    st.frozen[0] = 0;
+    st.frozen[1] = 0;
+    st.frozen[2] = 0;
+    st.frozen[3] = 0;
+  };
+  for (const auto cid : active_direct_ids_) {
+    roll(direct_accounts_[cid]);
+  }
+  for (auto &[client_id, account_state] : overflow_accounts_) {
+    (void)client_id;
+    roll(account_state);
   }
   return true;
 }
@@ -169,22 +196,24 @@ auto FrontClearing::onTradingDayRollover() -> bool {
 auto FrontClearing::seedPosition(simex::common::ClientId client_id,
                                  const PositionState &position) -> bool {
   if (client_id == simex::common::INVALID_CLIENT_ID) return false;
-  for (const auto &[key, reservation] : reservations_) {
-    if (key.client_id == client_id) return false;
-  }
-  auto &account_state = account(client_id);
-  if (account_state.frozen_long_today != 0 || account_state.frozen_long_yesterday != 0 ||
-      account_state.frozen_short_today != 0 || account_state.frozen_short_yesterday != 0) {
+  if (reservations_.hasClient(client_id)) return false;
+  auto &account_state = getOrCreateAccount(client_id);
+  if (account_state.frozen[0] != 0 || account_state.frozen[1] != 0 ||
+      account_state.frozen[2] != 0 || account_state.frozen[3] != 0) {
     return false;
   }
-  account_state.position = position;
+  account_state.pos[1] = position.long_today;
+  account_state.pos[3] = position.long_yesterday;
+  account_state.pos[0] = position.short_today;
+  account_state.pos[2] = position.short_yesterday;
   return true;
 }
 
 auto FrontClearing::canonicalState() const -> std::string {
   std::vector<simex::common::ClientId> client_ids;
-  client_ids.reserve(accounts_.size());
-  for (const auto &[client_id, account_state] : accounts_) {
+  client_ids.reserve(active_direct_ids_.size() + overflow_accounts_.size());
+  for (const auto cid : active_direct_ids_) client_ids.push_back(cid);
+  for (const auto &[client_id, account_state] : overflow_accounts_) {
     (void)account_state;
     client_ids.push_back(client_id);
   }
@@ -192,53 +221,53 @@ auto FrontClearing::canonicalState() const -> std::string {
 
   std::ostringstream output;
   for (const auto client_id : client_ids) {
-    const auto &account_state = accounts_.at(client_id);
-    output << client_id << ':' << account_state.position.long_today << ':'
-           << account_state.position.long_yesterday << ':'
-           << account_state.position.short_today << ':'
-           << account_state.position.short_yesterday << ':'
-           << account_state.frozen_long_today << ':'
-           << account_state.frozen_long_yesterday << ':'
-           << account_state.frozen_short_today << ':'
-           << account_state.frozen_short_yesterday << ';';
+    const auto *st = findAccount(client_id);
+    // Original order: long_today, long_yesterday, short_today, short_yesterday,
+    // frozen_long_today, frozen_long_yesterday, frozen_short_today, frozen_short_yesterday.
+    output << client_id << ':' << st->pos[1] << ':' << st->pos[3] << ':' << st->pos[0] << ':'
+           << st->pos[2] << ':' << st->frozen[1] << ':' << st->frozen[3] << ':' << st->frozen[0]
+           << ':' << st->frozen[2] << ';';
   }
-  std::vector<OrderKey> reservation_keys;
-  reservation_keys.reserve(reservations_.size());
-  for (const auto &[key, reservation] : reservations_) {
-    (void)reservation;
-    reservation_keys.push_back(key);
-  }
-  std::sort(reservation_keys.begin(), reservation_keys.end(), [](const auto &left, const auto &right) {
+
+  struct ResEntry {
+    simex::common::ClientId client_id;
+    simex::common::ClientOrderId client_order_id;
+    std::uint32_t remaining;
+  };
+  std::vector<ResEntry> entries;
+  entries.reserve(reservations_.size());
+  reservations_.forEach([&](simex::common::ClientId cid, simex::common::ClientOrderId oid,
+                            std::uint32_t rem) { entries.push_back({cid, oid, rem}); });
+  std::sort(entries.begin(), entries.end(), [](const auto &left, const auto &right) {
     if (left.client_id != right.client_id) return left.client_id < right.client_id;
     return left.client_order_id < right.client_order_id;
   });
-  for (const auto &key : reservation_keys) {
-    const auto &reservation = reservations_.at(key);
-    output << 'r' << key.client_id << ':' << key.client_order_id << ':'
-           << reservation.remaining << ';';
+  for (const auto &entry : entries) {
+    output << 'r' << entry.client_id << ':' << entry.client_order_id << ':' << entry.remaining
+           << ';';
   }
   return output.str();
 }
 
 auto FrontClearing::position(simex::common::ClientId client_id) const noexcept -> PositionState {
-  const auto found = accounts_.find(client_id);
-  return found == accounts_.end() ? PositionState{} : found->second.position;
+  const auto *st = findAccount(client_id);
+  return st == nullptr ? PositionState{} : toPositionState(*st);
 }
 
 auto FrontClearing::frozenCloseToday(simex::common::ClientId client_id,
-                                     simex::common::Side side) const noexcept -> simex::common::Qty {
-  const auto found = accounts_.find(client_id);
-  if (found == accounts_.end()) return 0;
-  return side == simex::common::Side::BUY ? found->second.frozen_short_today
-                                   : found->second.frozen_long_today;
+                                     simex::common::Side side) const noexcept
+    -> simex::common::Qty {
+  const auto *st = findAccount(client_id);
+  if (st == nullptr) return 0;
+  return st->frozen[side == simex::common::Side::BUY ? 0U : 1U];
 }
 
 auto FrontClearing::frozenCloseYesterday(simex::common::ClientId client_id,
-                                         simex::common::Side side) const noexcept -> simex::common::Qty {
-  const auto found = accounts_.find(client_id);
-  if (found == accounts_.end()) return 0;
-  return side == simex::common::Side::BUY ? found->second.frozen_short_yesterday
-                                   : found->second.frozen_long_yesterday;
+                                         simex::common::Side side) const noexcept
+    -> simex::common::Qty {
+  const auto *st = findAccount(client_id);
+  if (st == nullptr) return 0;
+  return st->frozen[side == simex::common::Side::BUY ? 2U : 3U];
 }
 
 }  // namespace simex::exchange
