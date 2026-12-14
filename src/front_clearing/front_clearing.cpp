@@ -7,7 +7,11 @@
 
 namespace simex::exchange {
 
-FrontClearing::FrontClearing() : reservations_(256) {}
+FrontClearing::FrontClearing() : reservations_(256) {
+  // Reserve full direct-account capacity up front so AccountState pointers held
+  // by ActiveAggressive stay stable even if higher client IDs arrive later.
+  direct_accounts_.reserve(kDirectAccountLimit);
+}
 
 auto FrontClearing::growOrOverflowAccount(simex::common::ClientId client_id) -> AccountState & {
   if (client_id < kDirectAccountLimit) {

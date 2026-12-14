@@ -1,10 +1,12 @@
 #pragma once
 
 #include <bit>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <new>
+#include <type_traits>
 #include <utility>
 
 #if defined(__SSE2__)
@@ -20,6 +22,9 @@ namespace simex::common {
 /// and Knuth backward-shift deletion.
 template <typename Key, typename Value, Value kEmptyValue>
 class FlatIntMap final {
+  static_assert(std::is_trivially_copyable_v<Key> && std::is_trivially_copyable_v<Value>,
+                "FlatIntMap requires trivially copyable Key and Value types");
+
  public:
   struct Slot final {
     Key key{};
@@ -72,6 +77,7 @@ class FlatIntMap final {
   [[nodiscard]] auto contains(Key key) const noexcept -> bool { return find(key) != nullptr; }
 
   auto tryInsert(Key key, Value value) -> bool {
+    assert(value != kEmptyValue);
     if (size_ >= max_load_) [[unlikely]] {
       rehash(capacity_ * 2);
     }
@@ -90,6 +96,7 @@ class FlatIntMap final {
   }
 
   auto insertOrAssign(Key key, Value value) -> void {
+    assert(value != kEmptyValue);
     if (size_ >= max_load_) [[unlikely]] {
       rehash(capacity_ * 2);
     }
@@ -312,10 +319,13 @@ class ClientOrderMap final {
 
   /// Software-prefetch the primary 16-byte SIMD control group for (client_id, order_id).
   auto prefetch(ClientId client_id, ClientOrderId order_id) const noexcept -> void {
+#if defined(__GNUC__) || defined(__clang__)
     const std::uint64_t h = mixKey(client_id, order_id);
     const std::size_t base = groupFromHash(h) << 4U;
-#if defined(__GNUC__) || defined(__clang__)
     __builtin_prefetch(ctrl_ + base, 1, 3);
+#else
+    (void)client_id;
+    (void)order_id;
 #endif
   }
 
@@ -405,6 +415,7 @@ class ClientOrderMap final {
         ctrl_[insert_pos] = h2;
         slots_[insert_pos] = {order_id, client_id, value};
         ++size_;
+        ++epoch_;
         return true;
       }
       group = (group + 1U) & group_mask_;

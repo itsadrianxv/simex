@@ -4,23 +4,7 @@
 #include <stdexcept>
 #include <utility>
 
-#if defined(__x86_64__) || defined(_M_X64)
-#include <immintrin.h>
-#endif
-
 namespace simex::runtime {
-
-namespace {
-
-inline auto cpuRelax() noexcept -> void {
-#if defined(__x86_64__) || defined(_M_X64)
-  _mm_pause();
-#else
-  std::this_thread::yield();
-#endif
-}
-
-}  // namespace
 
 ExchangeRuntime::ExchangeRuntime(ExchangeRuntimeConfig config)
     : config_(std::move(config)),
@@ -219,24 +203,42 @@ auto ExchangeRuntime::drainEngineOutputs() -> void {
     const std::size_t update_count = engine_updates_.sizeSingleThreaded();
     if (update_count > 0) {
       std::lock_guard snapshot_lock(snapshot_mutex_);
-      if (!updates_.tryPushBatch(update_count, [&](std::size_t i) -> const auto & {
-            const auto &update = engine_updates_.atSingleThreaded(i);
-            snapshot_synthesizer_.apply({++market_sequence_, update});
-            return update;
-          })) {
-        throw std::runtime_error("Runtime market queue overflow");
+      if (update_count <= updates_.capacity()) [[likely]] {
+        if (!updates_.tryPushBatch(update_count, [&](std::size_t i) -> const auto & {
+              const auto &update = engine_updates_.atSingleThreaded(i);
+              snapshot_synthesizer_.apply({++market_sequence_, update});
+              return update;
+            })) {
+          throw std::runtime_error("Runtime market queue overflow");
+        }
+        engine_updates_.clearSingleThreaded();
+      } else {
+        engine_updates_.drainSingleThreaded([&](const simex::exchange::MarketUpdate &update) {
+          if (!updates_.tryPush(update)) {
+            throw std::runtime_error("Runtime market queue overflow");
+          }
+          snapshot_synthesizer_.apply({++market_sequence_, update});
+        });
       }
-      engine_updates_.clearSingleThreaded();
     }
     const std::size_t response_count = engine_responses_.sizeSingleThreaded();
     if (response_count > 0) {
-      if (!responses_.tryPushBatch(response_count, [&](std::size_t i) -> const auto & {
-            return engine_responses_.atSingleThreaded(i);
-          })) {
-        throw std::runtime_error("Runtime response queue overflow");
+      if (response_count <= responses_.capacity()) [[likely]] {
+        if (!responses_.tryPushBatch(response_count, [&](std::size_t i) -> const auto & {
+              return engine_responses_.atSingleThreaded(i);
+            })) {
+          throw std::runtime_error("Runtime response queue overflow");
+        }
+        engine_responses_.clearSingleThreaded();
+        published_external_response = true;
+      } else {
+        engine_responses_.drainSingleThreaded([&](const simex::exchange::ClientResponse &response) {
+          if (!responses_.tryPush(response)) {
+            throw std::runtime_error("Runtime response queue overflow");
+          }
+          published_external_response = true;
+        });
       }
-      engine_responses_.clearSingleThreaded();
-      published_external_response = true;
     }
   }
 
@@ -254,9 +256,14 @@ auto ExchangeRuntime::tickParticipantSimulator() -> bool {
     requests = participant_simulator_.tick(current_time_, matching_engine_.phase());
   }
   if (requests.empty()) return true;
+  const std::size_t flush_watermark = std::max<std::size_t>(1U, config_.queue_capacity / 2U);
   for (const auto &request : requests) {
     if (!isInternalClient(request.client_id) || !matching_engine_.processClientRequest(request)) {
       return false;
+    }
+    if (engine_updates_.sizeSingleThreaded() >= flush_watermark ||
+        engine_responses_.sizeSingleThreaded() >= flush_watermark) {
+      drainEngineOutputs();
     }
   }
   drainEngineOutputs();
@@ -284,8 +291,12 @@ auto ExchangeRuntime::run() -> void {
     }
     state_.store(RuntimeState::READY, std::memory_order_release);
 
+    // Only batch commands when external queues have ample headroom so small
+    // queue_capacity configurations keep strict per-command draining.
     const std::size_t batch_limit =
-        std::min<std::size_t>(64U, std::max<std::size_t>(1U, config_.queue_capacity / 4U));
+        config_.queue_capacity < 64U
+            ? 1U
+            : std::min<std::size_t>(64U, config_.queue_capacity / 4U);
     const std::size_t flush_watermark = std::max<std::size_t>(1U, config_.queue_capacity / 2U);
     std::uint32_t idle_spins = 0;
     constexpr std::uint32_t kMaxIdleSpins = 4096;
@@ -305,13 +316,14 @@ auto ExchangeRuntime::run() -> void {
             });
         if (processed == 0) break;
         did_work = true;
+        drainEngineOutputs();
         if (failed) {
           state_.store(RuntimeState::FAILED, std::memory_order_release);
           stop_requested_.store(true, std::memory_order_release);
           break;
         }
-        drainEngineOutputs();
       }
+      if (stop_requested_.load(std::memory_order_relaxed)) break;
       if (config_.clock_mode == ClockMode::REALTIME &&
           (did_work || (idle_spins & 63U) == 0)) {
         if (!advanceRealtime()) {
@@ -330,7 +342,7 @@ auto ExchangeRuntime::run() -> void {
         idle_spins = 0;
       } else if (idle_spins < kMaxIdleSpins) {
         ++idle_spins;
-        cpuRelax();
+        simex::common::cpuRelax();
       } else {
         // Dekker barrier: publish sleeping_ = true and issue a full fence before
         // re-checking commands_ so no concurrent submit() wakeup can be lost.

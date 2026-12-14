@@ -6,10 +6,7 @@
 #include <chrono>
 #include <cstring>
 
-#if defined(__x86_64__) || defined(_M_X64)
-#include <immintrin.h>
-#endif
-
+#include "common/lf_queue.h"
 #include "transport/protocol.h"
 
 namespace simex::transport {
@@ -18,14 +15,6 @@ constexpr int kPollTimeoutMs = 10;
 constexpr auto kResponseTimeout = std::chrono::seconds(5);
 constexpr std::uint32_t kMaxIdleSpins = 1024;
 constexpr std::uint32_t kSpinPollInterval = 64;
-
-inline auto cpuRelax() noexcept -> void {
-#if defined(__x86_64__) || defined(_M_X64)
-  _mm_pause();
-#else
-  std::this_thread::yield();
-#endif
-}
 }  // namespace
 
 TcpOrderGateway::~TcpOrderGateway() { stop(); }
@@ -96,8 +85,8 @@ auto TcpOrderGateway::stop() -> void {
   if (thread_.joinable()) thread_.join();
   sleeping_.store(false, std::memory_order_seq_cst);
   event_fd_open_.store(false, std::memory_order_seq_cst);
-  while (active_notifiers_.load(std::memory_order_acquire) != 0) {
-    cpuRelax();
+  while (active_notifiers_.load(std::memory_order_seq_cst) != 0) {
+    simex::common::cpuRelax();
   }
   server_.stop();
   if (event_fd_ >= 0) {
@@ -172,12 +161,11 @@ void TcpOrderGateway::run() {
     bool did_work = drainResponses();
     if (!healthy_.load(std::memory_order_relaxed)) break;
 
-    const bool has_outbound = session_ != nullptr && session_->outboundPendingSize() > 0;
-    const bool should_poll_now = did_work || has_outbound || session_ == nullptr ||
-                                 (idle_spins % kSpinPollInterval) == 0;
+    const bool should_poll_now =
+        did_work || session_ == nullptr || (idle_spins % kSpinPollInterval) == 0;
 
     if (should_poll_now) {
-      if (session_ != nullptr && (did_work || has_outbound || idle_spins < kMaxIdleSpins)) {
+      if (session_ != nullptr && (did_work || idle_spins < kMaxIdleSpins)) {
         if (!server_.poll(0)) {
           healthy_.store(false);
           break;
@@ -238,7 +226,7 @@ void TcpOrderGateway::run() {
       idle_spins = 0;
     } else if (session_ != nullptr && idle_spins < kMaxIdleSpins) {
       ++idle_spins;
-      cpuRelax();
+      simex::common::cpuRelax();
     }
   }
 }

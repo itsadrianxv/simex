@@ -331,7 +331,7 @@ auto MatchingEngine::validateNew(const ClientRequest &request) const noexcept
     if (previous_settlement_ticks_ == simex::common::INVALID_PRICE_TICKS) [[unlikely]] {
       return simex::common::ReasonCode::REFERENCE_PRICE_UNAVAILABLE;
     }
-    if (static_cast<std::uint64_t>(request.price_ticks - lower_price_limit_) > price_limit_span_)
+    if (request.price_ticks < lower_price_limit_ || request.price_ticks > upper_price_limit_)
         [[unlikely]] {
       return simex::common::ReasonCode::PRICE_LIMIT_EXCEEDED;
     }

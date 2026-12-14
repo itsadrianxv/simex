@@ -38,13 +38,13 @@ struct MatchResult final {
 /// One instrument's price-time-priority resting order book.
 ///
 /// Resting orders live in 64-byte cache-line-aligned MemPool slots linked by
-/// 32-bit intrusive indices per price level, indexed by flat zero-tombstone
-/// hash maps and two-level hardware bitsets (tzcnt/lzcnt) so steady-state
-/// add/cancel/match executes in O(1) with zero heap allocation.
+/// 32-bit intrusive indices per price level, indexed by a 16-way SIMD
+/// SwissTable map (`ClientOrderMap`), a lazy zero-tombstone `FlatIntMap`, and
+/// two-level hardware bitsets (tzcnt/lzcnt) so steady-state add/cancel/match
+/// executes in O(1) with zero heap allocation.
 class MEOrderBook final {
  public:
   static constexpr std::uint32_t kInvalidIndex = simex::common::MemPool<int>::kInvalidIndex;
-  using SlotHint = simex::common::ClientOrderMap<kInvalidIndex>::SlotHint;
 
   explicit MEOrderBook(simex::common::InstrumentConfig config);
 
@@ -102,7 +102,7 @@ class MEOrderBook final {
   [[nodiscard]] auto canCross(simex::common::Side side, simex::common::OrderType order_type,
                               simex::common::PriceTicks price_ticks) const noexcept -> bool {
     if (side == simex::common::Side::BUY) {
-      if (best_ask_idx_ < 0) return false;
+      if (best_ask_idx_ == kNoAsk) return false;
       return order_type == simex::common::OrderType::MARKET ||
              price_ticks >= lower_tick_ + static_cast<simex::common::PriceTicks>(best_ask_idx_);
     }
@@ -310,13 +310,24 @@ class MEOrderBook final {
         const bool buy_done = (buy_rem == 0);
         const bool sell_done = (sell_rem == 0);
 
-        const PassiveFillView buy_view{buy->client_id,      0,
+        simex::common::TickerId buy_ticker = 0;
+        simex::common::TickerId sell_ticker = 0;
+        if (!rare_meta_.empty()) [[unlikely]] {
+          if (const auto it = rare_meta_.find(buy_idx); it != rare_meta_.end()) {
+            buy_ticker = it->second.ticker_id;
+          }
+          if (const auto it = rare_meta_.find(sell_idx); it != rare_meta_.end()) {
+            sell_ticker = it->second.ticker_id;
+          }
+        }
+
+        const PassiveFillView buy_view{buy->client_id,      buy_ticker,
                                        buy->client_order_id, buy->market_order_id,
                                        buy->side,           buy->position_effect,
                                        buy->price_ticks,    buy->orig_qty,
                                        buy_rem,             fill_qty,
                                        buy->rx_time,        buy_done};
-        const PassiveFillView sell_view{sell->client_id,      0,
+        const PassiveFillView sell_view{sell->client_id,      sell_ticker,
                                         sell->client_order_id, sell->market_order_id,
                                         sell->side,           sell->position_effect,
                                         sell->price_ticks,    sell->orig_qty,
@@ -604,7 +615,6 @@ class MEOrderBook final {
   simex::common::MemPool<OrderNode> orders_pool_;
   simex::common::PriceTicks lower_tick_ = 0;
   simex::common::PriceTicks upper_tick_ = 0;
-  std::uint64_t price_span_ = 0;
   bool has_price_band_ = false;
   bool market_index_active_ = false;
   std::int32_t best_bid_idx_ = -1;

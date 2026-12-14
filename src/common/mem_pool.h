@@ -5,6 +5,7 @@
 #include <memory>
 #include <new>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 #include "common/macros.h"
@@ -20,6 +21,9 @@ namespace simex::common {
 /// with L1d-hot temporal locality.
 template <typename T>
 class MemPool final {
+  static_assert(std::is_trivially_destructible_v<T>,
+                "MemPool requires trivially destructible element types");
+
  public:
   static constexpr std::uint32_t kInvalidIndex = ~std::uint32_t{0};
 
@@ -40,7 +44,7 @@ class MemPool final {
 
   /// Allocate an object in O(1) time from the LIFO free-list or bump frontier.
   template <typename... Args>
-  auto allocate(Args &&...args) noexcept -> T * {
+  auto allocate(Args &&...args) noexcept(std::is_nothrow_constructible_v<T, Args...>) -> T * {
     Slot *slot = nullptr;
     if (free_head_ != nullptr) [[likely]] {
       slot = free_head_;
@@ -54,10 +58,13 @@ class MemPool final {
 
   /// Return an object to the pool in O(1) time without calling its destructor.
   auto deallocate(const T *elem) noexcept -> void {
-    auto *slot = reinterpret_cast<Slot *>(const_cast<T *>(elem));
-    const auto elem_index = slot - store_;
-    SIMEX_ASSERT(elem_index >= 0 && static_cast<std::size_t>(elem_index) < capacity_,
+    const auto byte_offset = reinterpret_cast<const std::byte *>(elem) -
+                             reinterpret_cast<const std::byte *>(store_);
+    SIMEX_ASSERT(byte_offset >= 0 &&
+                     static_cast<std::size_t>(byte_offset) % sizeof(Slot) == 0 &&
+                     static_cast<std::size_t>(byte_offset) / sizeof(Slot) < capacity_,
                  "Element being deallocated does not belong to this Memory pool.");
+    Slot *slot = &store_[static_cast<std::size_t>(byte_offset) / sizeof(Slot)];
     slot->next_free = free_head_;
     free_head_ = slot;
   }
@@ -69,16 +76,17 @@ class MemPool final {
   }
 
   [[nodiscard]] auto indexOf(const T *elem) const noexcept -> std::uint32_t {
-    const auto *slot = reinterpret_cast<const Slot *>(elem);
-    return static_cast<std::uint32_t>(slot - store_);
+    const auto byte_offset = reinterpret_cast<const std::byte *>(elem) -
+                             reinterpret_cast<const std::byte *>(store_);
+    return static_cast<std::uint32_t>(static_cast<std::size_t>(byte_offset) / sizeof(Slot));
   }
 
   [[nodiscard]] auto atIndex(std::uint32_t index) noexcept -> T * {
-    return reinterpret_cast<T *>(store_[index].storage);
+    return std::launder(reinterpret_cast<T *>(store_[index].storage));
   }
 
   [[nodiscard]] auto atIndex(std::uint32_t index) const noexcept -> const T * {
-    return reinterpret_cast<const T *>(store_[index].storage);
+    return std::launder(reinterpret_cast<const T *>(store_[index].storage));
   }
 
   [[nodiscard]] auto capacity() const noexcept -> std::size_t { return capacity_; }

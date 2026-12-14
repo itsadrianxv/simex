@@ -15,6 +15,9 @@ auto SnapshotSynthesizer::apply(const PublicMarketUpdate &update) -> void {
   switch (update.update.type) {
     case simex::common::MarketUpdateType::ADD: {
       const bool reused = !free_slots_.empty();
+      if (!reused) {
+        slots_.reserve(slots_.size() + 1U);
+      }
       const std::uint32_t idx =
           reused ? free_slots_.back() : static_cast<std::uint32_t>(slots_.size());
       if (index_.tryInsert(moid, idx)) [[likely]] {
