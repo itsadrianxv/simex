@@ -7,7 +7,9 @@ ExchangeService::ExchangeService(ExchangeServiceConfig config)
 ExchangeService::~ExchangeService() { stop(); }
 
 auto ExchangeService::start() -> bool {
-  if (started_.load() || !runtime_.start()) return false;
+  if (started_.load()) return false;
+  runtime_.setResponseNotifier([this] { tcp_.notifyResponseAvailable(); });
+  if (!runtime_.start()) return false;
   if (!tcp_.start([this](const auto& r, auto s) { return onRequest(r, s); },
                   [this](auto* r, auto* s) { return nextResponse(r, s); })) {
     runtime_.stop(); return false;

@@ -27,6 +27,9 @@ class TcpOrderGateway final {
   auto operator=(const TcpOrderGateway &) -> TcpOrderGateway & = delete;
   auto start(RequestHandler request_handler, ResponseSource response_source) -> bool;
   auto stop() -> void;
+  /// Wake the gateway event loop when new responses are available while it is
+  /// parked in epoll_wait. Lock-free and safe to call from the runtime thread.
+  auto notifyResponseAvailable() noexcept -> void;
   [[nodiscard]] auto boundPort() const noexcept -> std::uint16_t { return server_.boundPort(); }
   [[nodiscard]] auto healthy() const noexcept -> bool { return healthy_.load(); }
   [[nodiscard]] auto peerClosed() const noexcept -> bool { return peer_closed_.load(); }
@@ -42,6 +45,10 @@ class TcpOrderGateway final {
   std::atomic<bool> stopping_{false};
   std::atomic<bool> healthy_{true};
   std::atomic<bool> peer_closed_{false};
+  alignas(64) std::atomic<bool> sleeping_{false};
+  alignas(64) std::atomic<bool> wake_pending_{false};
+  std::atomic<bool> event_fd_open_{false};
+  std::atomic<std::uint32_t> active_notifiers_{0};
   // TODO: replace stopping_ flag with std::stop_token plumbing.
   std::jthread thread_;
   TCPServer server_;

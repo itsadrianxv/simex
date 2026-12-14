@@ -51,14 +51,19 @@ void UdpMarketDataPublisher::run() {
   };
   try {
   auto next_snapshot = std::chrono::steady_clock::now();
-  while (!stopping_.load()) {
+  std::vector<std::byte> packet;
+  simex::exchange::Snapshot snapshot;
+  while (!stopping_.load(std::memory_order_relaxed)) {
     simex::exchange::MarketUpdate update; std::uint64_t sequence = 0;
-    for (std::size_t batch = 0; batch < 256 && !stopping_.load() && updates_ && updates_(&update, &sequence); ++batch) {
+    std::size_t drained = 0;
+    for (; drained < 256 && !stopping_.load(std::memory_order_relaxed) && updates_ && updates_(&update, &sequence); ++drained) {
       WireUpdate wire{}; wire.header.kind = static_cast<std::uint8_t>(MessageKind::UPDATE); wire.header.payload_size = sizeof(wire.update); wire.header.sequence = sequence; wire.update = update;
       sendPacket(&wire, sizeof(wire));
     }
     if (snapshot_interval_.count() > 0 && std::chrono::steady_clock::now() >= next_snapshot) {
-      simex::exchange::Snapshot snapshot; bool available = false;
+      snapshot.orders.clear();
+      snapshot.last_incremental_sequence = 0;
+      bool available = false;
       if (snapshots_) available = snapshots_(&snapshot);
       else if (legacy_snapshots_) { std::uint64_t last = 0; available = legacy_snapshots_(&last); snapshot.last_incremental_sequence = last; }
       if (available) {
@@ -66,7 +71,7 @@ void UdpMarketDataPublisher::run() {
           throw std::runtime_error("Snapshot exceeds v1 UDP datagram capacity");
         WireSnapshotPrefix prefix{}; prefix.header.kind = static_cast<std::uint8_t>(MessageKind::SNAPSHOT); prefix.header.sequence = snapshot.last_incremental_sequence; prefix.order_count = static_cast<std::uint32_t>(snapshot.orders.size());
         prefix.header.payload_size = static_cast<std::uint32_t>(sizeof(prefix.order_count) + sizeof(prefix.reserved) + snapshot.orders.size() * sizeof(WireSnapshotOrder));
-        std::vector<std::byte> packet(sizeof(prefix) + snapshot.orders.size() * sizeof(WireSnapshotOrder));
+        packet.resize(sizeof(prefix) + snapshot.orders.size() * sizeof(WireSnapshotOrder));
         std::memcpy(packet.data(), &prefix, sizeof(prefix));
         auto *orders = reinterpret_cast<WireSnapshotOrder *>(packet.data() + sizeof(prefix));
         for (std::size_t i = 0; i < snapshot.orders.size(); ++i) { orders[i].sequence = snapshot.orders[i].sequence; orders[i].update = snapshot.orders[i].update; }
@@ -74,7 +79,9 @@ void UdpMarketDataPublisher::run() {
       }
       next_snapshot = std::chrono::steady_clock::now() + snapshot_interval_;
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (drained == 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
   }
   } catch (...) { healthy_.store(false); }
 #endif
