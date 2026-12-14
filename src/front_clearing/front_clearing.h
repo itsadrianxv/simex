@@ -36,9 +36,21 @@ struct ClearingAdmission final {
 ///
 /// Accounts for dense client IDs (`< kDirectAccountLimit`) live in a flat
 /// direct-indexed array for single-instruction L1d lookup, while live order
-/// reservations live in a 16-byte-per-slot zero-tombstone ClientOrderMap so
+/// reservations live in a 16-way SIMD SwissTable map (`ClientOrderMap`) so
 /// steady-state validate/fill/cancel performs zero heap allocation.
 class FrontClearing final {
+  /// Compact 32-byte account state (2 accounts per 64-byte cache line).
+  /// Indexed by close bucket:
+  ///   0 = short_today     (CLOSE_TODAY + BUY)
+  ///   1 = long_today      (CLOSE_TODAY + SELL)
+  ///   2 = short_yesterday (CLOSE_YESTERDAY + BUY)
+  ///   3 = long_yesterday  (CLOSE_YESTERDAY + SELL)
+  struct AccountState final {
+    simex::common::Qty pos[4]{0, 0, 0, 0};
+    simex::common::Qty frozen[4]{0, 0, 0, 0};
+  };
+  static_assert(sizeof(AccountState) == 32);
+
  public:
   using ReservationHint = simex::common::ClientOrderMap<0>::SlotHint;
 
@@ -50,7 +62,7 @@ class FrontClearing final {
     bool is_open = true;
     std::uint8_t close_bucket = 0;
     ReservationHint slot_hint{};
-    void *account_ptr = nullptr;
+    AccountState *account_ptr = nullptr;
   };
 
   FrontClearing();
@@ -70,7 +82,7 @@ class FrontClearing final {
     if (fill_qty == 0 || fill_qty > active.remaining) [[unlikely]] {
       return false;
     }
-    auto *acct = static_cast<AccountState *>(active.account_ptr);
+    AccountState *acct = active.account_ptr;
     if (active.is_open) [[likely]] {
       const std::size_t open_bucket = (active.side == simex::common::Side::BUY) ? 1U : 0U;
       acct->pos[open_bucket] += fill_qty;
@@ -94,8 +106,7 @@ class FrontClearing final {
   [[gnu::always_inline]] inline auto releaseRemainder(const ActiveAggressive &active) noexcept
       -> void {
     if (!active.is_open) [[unlikely]] {
-      auto *acct = static_cast<AccountState *>(active.account_ptr);
-      acct->frozen[active.close_bucket] -= active.remaining;
+      active.account_ptr->frozen[active.close_bucket] -= active.remaining;
     }
   }
 
@@ -115,18 +126,6 @@ class FrontClearing final {
 
  private:
   static constexpr std::size_t kDirectAccountLimit = 4096;
-
-  /// Compact 32-byte account state (2 accounts per 64-byte cache line).
-  /// Indexed by close bucket:
-  ///   0 = short_today     (CLOSE_TODAY + BUY)
-  ///   1 = long_today      (CLOSE_TODAY + SELL)
-  ///   2 = short_yesterday (CLOSE_YESTERDAY + BUY)
-  ///   3 = long_yesterday  (CLOSE_YESTERDAY + SELL)
-  struct AccountState final {
-    simex::common::Qty pos[4]{0, 0, 0, 0};
-    simex::common::Qty frozen[4]{0, 0, 0, 0};
-  };
-  static_assert(sizeof(AccountState) == 32);
 
   static constexpr auto closeBucket(simex::common::Side side,
                                     simex::common::PositionEffect effect) noexcept -> std::size_t {
@@ -158,7 +157,7 @@ class FrontClearing final {
   std::vector<std::uint8_t> direct_present_;
   std::vector<simex::common::ClientId> active_direct_ids_;
   std::unordered_map<simex::common::ClientId, AccountState> overflow_accounts_;
-  // Live reservation remaining quantity is always > 0, so 0 is the empty sentinel.
+  // Live reservation remaining quantity indexed by (client_id, client_order_id).
   simex::common::ClientOrderMap<0> reservations_;
 };
 

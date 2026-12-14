@@ -23,7 +23,6 @@ auto MEOrderBook::setPriceBand(simex::common::PriceTicks lower_tick,
   }
   lower_tick_ = lower_tick;
   upper_tick_ = upper_tick;
-  price_span_ = static_cast<std::uint64_t>(upper_tick - lower_tick);
   has_price_band_ = true;
   best_bid_idx_ = -1;
   best_ask_idx_ = kNoAsk;
@@ -49,15 +48,11 @@ auto MEOrderBook::ensureMarketIndex() -> void {
 auto MEOrderBook::addOrder(const ClientRequest &request,
                            simex::common::MarketOrderId market_order_id,
                            simex::common::Qty leaves_qty, std::uint64_t arrival_index) -> bool {
-  if (!has_price_band_ || leaves_qty == 0 || market_order_id == simex::common::INVALID_ORDER_ID)
-      [[unlikely]] {
+  if (!has_price_band_ || leaves_qty == 0 || market_order_id == simex::common::INVALID_ORDER_ID ||
+      request.price_ticks < lower_tick_ || request.price_ticks > upper_tick_) [[unlikely]] {
     return false;
   }
-  const auto offset = static_cast<std::uint64_t>(request.price_ticks - lower_tick_);
-  if (request.price_ticks < lower_tick_ || offset > price_span_) [[unlikely]] {
-    return false;
-  }
-  const auto level_idx = static_cast<std::uint32_t>(offset);
+  const auto level_idx = static_cast<std::uint32_t>(request.price_ticks - lower_tick_);
   const bool is_buy = request.side == simex::common::Side::BUY;
 
   if (is_buy ? ask_bits_.test(level_idx) : bid_bits_.test(level_idx)) [[unlikely]] {
@@ -69,6 +64,9 @@ auto MEOrderBook::addOrder(const ClientRequest &request,
     if (market_orders_.contains(market_order_id)) return false;
   }
 
+  if (live_count_ >= config_.max_open_orders) [[unlikely]] {
+    return false;
+  }
   auto *node = orders_pool_.allocate();
   const std::uint32_t node_idx = orders_pool_.indexOf(node);
   if (!client_orders_.tryInsert(request.client_id, request.client_order_id, node_idx))

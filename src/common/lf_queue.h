@@ -7,13 +7,27 @@
 #include <memory>
 #include <new>
 #include <stdexcept>
+#include <thread>
 #include <type_traits>
 #include <utility>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace simex::common {
 
 /// Cache-line size assumed for false-sharing isolation on x86-64 / ARM64.
 inline constexpr std::size_t kCacheLineSize = 64;
+
+/// Architecture-portable spin-wait hint for bounded polling loops.
+inline auto cpuRelax() noexcept -> void {
+#if defined(__x86_64__) || defined(_M_X64)
+  _mm_pause();
+#else
+  std::this_thread::yield();
+#endif
+}
 
 /// A bounded single-producer/single-consumer wait-free ring buffer.
 ///
@@ -59,7 +73,8 @@ class LFQueue final {
   [[nodiscard]] auto size() const noexcept -> std::size_t {
     const std::size_t r = read_index_.load(std::memory_order_acquire);
     const std::size_t w = write_index_.load(std::memory_order_acquire);
-    return w >= r ? (w - r) : 0;
+    const std::size_t diff = w >= r ? (w - r) : 0;
+    return diff > capacity_ ? capacity_ : diff;
   }
 
   [[nodiscard]] auto empty() const noexcept -> bool {
@@ -211,16 +226,28 @@ class LFQueue final {
         return false;
       }
     }
-    for (std::size_t i = 0; i < count; ++i) {
-      T *slot = reinterpret_cast<T *>(slots_[(w + i) & mask_].storage);
-      std::construct_at(slot, producer(i));
+    std::size_t constructed = 0;
+    try {
+      for (; constructed < count; ++constructed) {
+        T *slot = reinterpret_cast<T *>(slots_[(w + constructed) & mask_].storage);
+        std::construct_at(slot, producer(constructed));
+      }
+    } catch (...) {
+      if constexpr (!std::is_trivially_destructible_v<T>) {
+        for (std::size_t j = 0; j < constructed; ++j) {
+          std::destroy_at(slotPtr((w + j) & mask_));
+        }
+      }
+      throw;
     }
     write_index_.store(w + count, std::memory_order_release);
     return true;
   }
 
  private:
-  struct alignas(sizeof(T) >= 32 ? kCacheLineSize : alignof(T)) Slot {
+  static constexpr std::size_t kSlotAlignment =
+      sizeof(T) >= 32 ? (alignof(T) > kCacheLineSize ? alignof(T) : kCacheLineSize) : alignof(T);
+  struct alignas(kSlotAlignment) Slot {
     alignas(T) std::byte storage[sizeof(T)];
   };
 
