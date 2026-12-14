@@ -418,17 +418,15 @@ auto ParticipantSimulator::bestAsk() const noexcept
 }
 
 auto ParticipantSimulator::findBot(simex::common::ClientId client_id) -> Bot * {
-  const auto found = std::find_if(bots_.begin(), bots_.end(), [client_id](const auto &bot) {
-    return bot.client_id == client_id;
-  });
-  return found == bots_.end() ? nullptr : &*found;
+  if (bots_.empty() || client_id < config_.client_id_start) return nullptr;
+  const auto offset = static_cast<std::size_t>(client_id - config_.client_id_start);
+  return offset < bots_.size() ? &bots_[offset] : nullptr;
 }
 
 auto ParticipantSimulator::findBot(simex::common::ClientId client_id) const -> const Bot * {
-  const auto found = std::find_if(bots_.begin(), bots_.end(), [client_id](const auto &bot) {
-    return bot.client_id == client_id;
-  });
-  return found == bots_.end() ? nullptr : &*found;
+  if (bots_.empty() || client_id < config_.client_id_start) return nullptr;
+  const auto offset = static_cast<std::size_t>(client_id - config_.client_id_start);
+  return offset < bots_.size() ? &bots_[offset] : nullptr;
 }
 
 auto ParticipantSimulator::findOrder(Bot &bot, simex::common::ClientOrderId order_id)
