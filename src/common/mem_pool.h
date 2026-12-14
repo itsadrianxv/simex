@@ -1,85 +1,105 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <new>
 #include <string>
-#include <vector>
+#include <utility>
 
 #include "common/macros.h"
 
 namespace simex::common {
 
-template<typename T>
+/// Fixed-capacity O(1) object pool backed by a 64-byte-aligned contiguous slab.
+///
+/// Freed slots are linked through an intrusive LIFO free-list overlaid onto
+/// unused slot storage (zero per-slot metadata overhead), while never-used
+/// slots are handed out sequentially via a bump index so construction avoids
+/// touching unused memory and steady-state allocate/deallocate stays O(1)
+/// with L1d-hot temporal locality.
+template <typename T>
 class MemPool final {
  public:
-  explicit MemPool(std::size_t num_elems) :
-      store_(num_elems, {T(), true}) /* pre-allocation of vector storage. */ {
-    SIMEX_ASSERT(reinterpret_cast<const ObjectBlock *>(&(store_[0].object_)) == &(store_[0]),
-                 "T object should be first member of ObjectBlock.");
-  }
+  static constexpr std::uint32_t kInvalidIndex = ~std::uint32_t{0};
 
-  /// Allocate a new object of type T, use placement new to initialize the object, mark the block as in-use and return the object.
-  template<typename... Args>
-  auto allocate(Args... args) noexcept -> T * {
-    auto obj_block = &(store_[next_free_index_]);
-    SIMEX_ASSERT(obj_block->is_free_, "Expected free ObjectBlock at index:" + std::to_string(next_free_index_));
-    T *ret = &(obj_block->object_);
-    ret = new(ret) T(args...); // placement new.
-    obj_block->is_free_ = false;
-
-    updateNextFreeIndex();
-
-    return ret;
-  }
-
-  /// Return the object back to the pool by marking the block as free again.
-  /// Destructor is not called for the object.
-  auto deallocate(const T *elem) noexcept {
-    const auto elem_index = (reinterpret_cast<const ObjectBlock *>(elem) - &store_[0]);
-    SIMEX_ASSERT(elem_index >= 0 && static_cast<std::size_t>(elem_index) < store_.size(),
-                 "Element being deallocated does not belong to this Memory pool.");
-    SIMEX_ASSERT(!store_[elem_index].is_free_, "Expected in-use ObjectBlock at index:" + std::to_string(elem_index));
-    store_[elem_index].is_free_ = true;
-  }
-
-  // Deleted default, copy & move constructors and assignment-operators.
-  MemPool() = delete;
-
-  MemPool(const MemPool &) = delete;
-
-  MemPool(const MemPool &&) = delete;
-
-  auto operator=(const MemPool &) = delete;
-
-  auto operator=(const MemPool &&) = delete;
-
- private:
-  /// Find the next available free block to be used for the next allocation.
-  auto updateNextFreeIndex() noexcept {
-    const auto initial_free_index = next_free_index_;
-    while (!store_[next_free_index_].is_free_) {
-      ++next_free_index_;
-      if (UNLIKELY(next_free_index_ == store_.size())) { // hardware branch predictor should almost always predict this to be false any ways.
-        next_free_index_ = 0;
-      }
-      if (UNLIKELY(initial_free_index == next_free_index_)) {
-        SIMEX_ASSERT(initial_free_index != next_free_index_, "Memory Pool out of space.");
-      }
+  explicit MemPool(std::size_t num_elems) : capacity_(num_elems) {
+    if (capacity_ > 0) {
+      constexpr std::size_t alignment = alignof(Slot) > 64 ? alignof(Slot) : 64;
+      store_ = static_cast<Slot *>(
+          ::operator new(capacity_ * sizeof(Slot), std::align_val_t{alignment}));
     }
   }
 
-  /// It is better to have one vector of structs with two objects than two vectors of one object.
-  /// Consider how these are accessed and cache performance.
-  struct ObjectBlock {
-    T object_;
-    bool is_free_ = true;
+  ~MemPool() {
+    if (store_ != nullptr) {
+      constexpr std::size_t alignment = alignof(Slot) > 64 ? alignof(Slot) : 64;
+      ::operator delete(store_, std::align_val_t{alignment});
+    }
+  }
+
+  /// Allocate an object in O(1) time from the LIFO free-list or bump frontier.
+  template <typename... Args>
+  auto allocate(Args &&...args) noexcept -> T * {
+    Slot *slot = nullptr;
+    if (free_head_ != nullptr) [[likely]] {
+      slot = free_head_;
+      free_head_ = slot->next_free;
+    } else {
+      SIMEX_ASSERT(bump_index_ < capacity_, "Memory Pool out of space.");
+      slot = &store_[bump_index_++];
+    }
+    return std::construct_at(reinterpret_cast<T *>(slot->storage), std::forward<Args>(args)...);
+  }
+
+  /// Return an object to the pool in O(1) time without calling its destructor.
+  auto deallocate(const T *elem) noexcept -> void {
+    auto *slot = reinterpret_cast<Slot *>(const_cast<T *>(elem));
+    const auto elem_index = slot - store_;
+    SIMEX_ASSERT(elem_index >= 0 && static_cast<std::size_t>(elem_index) < capacity_,
+                 "Element being deallocated does not belong to this Memory pool.");
+    slot->next_free = free_head_;
+    free_head_ = slot;
+  }
+
+  /// Reset all slots to free in O(1) time (for trivially destructible T).
+  auto reset() noexcept -> void {
+    free_head_ = nullptr;
+    bump_index_ = 0;
+  }
+
+  [[nodiscard]] auto indexOf(const T *elem) const noexcept -> std::uint32_t {
+    const auto *slot = reinterpret_cast<const Slot *>(elem);
+    return static_cast<std::uint32_t>(slot - store_);
+  }
+
+  [[nodiscard]] auto atIndex(std::uint32_t index) noexcept -> T * {
+    return reinterpret_cast<T *>(store_[index].storage);
+  }
+
+  [[nodiscard]] auto atIndex(std::uint32_t index) const noexcept -> const T * {
+    return reinterpret_cast<const T *>(store_[index].storage);
+  }
+
+  [[nodiscard]] auto capacity() const noexcept -> std::size_t { return capacity_; }
+
+  MemPool() = delete;
+  MemPool(const MemPool &) = delete;
+  MemPool(const MemPool &&) = delete;
+  auto operator=(const MemPool &) = delete;
+  auto operator=(const MemPool &&) = delete;
+
+ private:
+  union Slot {
+    alignas(T) std::byte storage[sizeof(T)];
+    Slot *next_free;
   };
+  static_assert(sizeof(Slot) >= sizeof(Slot *));
 
-  /// We could've chosen to use a std::array that would allocate the memory on the stack instead of the heap.
-  /// We would have to measure to see which one yields better performance.
-  /// It is good to have objects on the stack but performance starts getting worse as the size of the pool increases.
-  std::vector<ObjectBlock> store_;
-
-  std::size_t next_free_index_ = 0;
+  Slot *store_ = nullptr;
+  Slot *free_head_ = nullptr;
+  std::size_t bump_index_ = 0;
+  std::size_t capacity_ = 0;
 };
 
 }  // namespace simex::common
